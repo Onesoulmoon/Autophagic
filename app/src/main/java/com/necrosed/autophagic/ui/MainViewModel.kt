@@ -1,6 +1,7 @@
 package com.necrosed.autophagic.ui
 
 import android.app.Application
+import android.content.IntentSender
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.necrosed.autophagic.data.db.AutophagicDatabase
@@ -9,12 +10,21 @@ import com.necrosed.autophagic.data.repository.BiomassRepository
 import com.necrosed.autophagic.worker.MetabolicCycleWorker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.cancellation.CancellationException
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val db by lazy { AutophagicDatabase.getInstance(application) }
-    private val repo by lazy { BiomassRepository(db.biomassDao(), application) }
+    private val repo by lazy { BiomassRepository(db, application) }
+
+    private val safe = kotlinx.coroutines.CoroutineExceptionHandler { _, e ->
+        com.necrosed.autophagic.CrashReporter.logNonFatal(getApplication(), "MainViewModel", e)
+        _status.value = AutoStatus.Failure("ERROR: ${e::class.java.simpleName}: ${e.message}")
+        _scanProgress.value = null
+    }
 
     // ─── LOADING ────────────────────────────────────────────────
     private val _isLoading = MutableStateFlow(true)
@@ -65,20 +75,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // ─── INIT ───────────────────────────────────────────────────
     init {
-        viewModelScope.launch {
+        viewModelScope.launch(safe) {
             kotlinx.coroutines.delay(400)
             _isLoading.value = false
             refreshMetabolicState()
         }
         MetabolicCycleWorker.schedule(getApplication())
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO + safe) {
+            // A review queue built in an earlier session is still in the database.
+            repo.getStagedBatch().takeIf { it.count > 0 }?.let { _stagedBatch.value = it }
+        }
+        viewModelScope.launch(safe) {
             biomass.collect { if (it != null) refreshMetabolicState() }
         }
     }
 
     // ─── METABOLIC STATE ─────────────────────────────────────────
     private fun refreshMetabolicState() {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(Dispatchers.IO + safe) {
             val b       = repo.getCurrentBiomass()
             val cycle   = repo.getLatestCycle()
             val reclaimed = repo.getTotalReclaimed()
@@ -98,32 +112,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // ─── SCAN ───────────────────────────────────────────────────
+    private var scanJob: kotlinx.coroutines.Job? = null
+
     fun runMetabolicCycle() {
-        _status.value = AutoStatus.Working("METABOLIC CYCLE INITIATING...")
-        viewModelScope.launch(Dispatchers.IO) {
+        if (scanJob?.isActive == true) return
+        _status.value = AutoStatus.Working("ANALYSING...")
+        scanJob = viewModelScope.launch(Dispatchers.IO + safe) {
+            repo.abortStaleCycles()
+            if (repo.hasRunningCycle()) {
+                _status.value = AutoStatus.Failure("ANOTHER ANALYSIS IS ALREADY RUNNING")
+                return@launch
+            }
+            val cycleId = repo.startCycle()
             try {
-                val cycleId = repo.startCycle()
+                val before = repo.totalSizeNow()
                 val biomass = repo.runFullScan(cycleId) { progress ->
                     _scanProgress.value = progress
                     _status.value = AutoStatus.Working(progress.message)
                 }
                 repo.completeCycle(cycleId, biomass)
-                repo.recordLedgerEntry(cycleId, biomass.totalBytes,
-                    biomass.redundantBytes + biomass.wasteBytes, 0L, 0)
+                repo.recordLedgerEntry(
+                    cycleId, biomass.totalBytes - before,
+                    biomass.redundantBytes + biomass.wasteBytes, 0L, 0
+                )
                 _scanProgress.value = null
-                _status.value = AutoStatus.Done("CYCLE COMPLETE — ${formatBytes(biomass.reclaimableBytes)} RECLAIMABLE")
+                _status.value = AutoStatus.Done("DONE — ${formatBytes(biomass.reclaimableBytes)} OF DUPLICATES / TEMP FOUND")
                 refreshMetabolicState()
+            } catch (e: CancellationException) {
+                withContext(NonCancellable) { repo.abortCycle(cycleId) }
+                _scanProgress.value = null
+                _status.value = AutoStatus.Idle
+                throw e
             } catch (e: Exception) {
-                _status.value = AutoStatus.Failure("CYCLE FAILED: ${e.message}")
+                repo.abortCycle(cycleId)
+                _status.value = AutoStatus.Failure("ANALYSIS FAILED: ${e.message}")
                 _scanProgress.value = null
             }
         }
     }
 
+    fun cancelMetabolicCycle() { scanJob?.cancel() }
+
     // ─── CLASS BROWSING ──────────────────────────────────────────
     fun openClass(massClass: MassClass) {
         _selectedClass.value = massClass
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(Dispatchers.IO + safe) {
             _classFiles.value = repo.getFilesForClass(massClass.name)
         }
     }
@@ -135,7 +168,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // ─── DUPLICATE GROUP ────────────────────────────────────────
     fun openGroup(groupId: Long) {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(Dispatchers.IO + safe) {
             _selectedGroup.value = repo.getDuplicateGroupWithMembers(groupId)
         }
     }
@@ -143,7 +176,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun clearSelectedGroup() { _selectedGroup.value = null }
 
     fun stageGroup(groupId: Long) {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(Dispatchers.IO + safe) {
             repo.stageGroupForRecycle(groupId)
             _selectedGroup.value = repo.getDuplicateGroupWithMembers(groupId)
             refreshStagedBatch()
@@ -151,7 +184,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearGroupStaging(groupId: Long) {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(Dispatchers.IO + safe) {
             repo.clearGroupStaging(groupId)
             _selectedGroup.value = repo.getDuplicateGroupWithMembers(groupId)
             refreshStagedBatch()
@@ -159,14 +192,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stageFile(id: Long) {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(Dispatchers.IO + safe) {
             repo.stageForRecycle(id)
             refreshStagedBatch()
         }
     }
 
     fun unstageFile(id: Long) {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(Dispatchers.IO + safe) {
             repo.unstageForRecycle(id)
             refreshStagedBatch()
         }
@@ -177,31 +210,73 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // ─── METABOLIZE (RECYCLE) ───────────────────────────────────
+    // Android 11+: the system shows its own confirmation. We emit the request, the Activity
+    // launches it, and the result comes back through onTrashResult(). Nothing is removed from
+    // our database (or reported as reclaimed) until the system confirms.
+    private val _trashRequests = MutableSharedFlow<IntentSender>(extraBufferCapacity = 1)
+    val trashRequests: SharedFlow<IntentSender> = _trashRequests.asSharedFlow()
+    private var pendingBatch: RecycleBatch? = null
+
     fun executeMetabolize() {
-        val batch = _stagedBatch.value ?: return
-        _status.value = AutoStatus.Working("METABOLIZING ${batch.count} ITEMS...")
-        viewModelScope.launch(Dispatchers.IO) {
-            val recycled = repo.executeRecycle(batch)
-            val bytes    = batch.items.take(recycled).sumOf { it.sizeBytes }
-            val cycleId  = repo.getLatestCycle()?.id ?: 0L
-            repo.recordLedgerEntry(cycleId, 0L, 0L, bytes, recycled)
-            _stagedBatch.value = null
-            _status.value = AutoStatus.Done("$recycled ITEMS METABOLIZED — ${formatBytes(bytes)} RECLAIMED")
-            refreshMetabolicState()
-            // Refresh class files if browsing
-            _selectedClass.value?.let { openClass(it) }
+        _status.value = AutoStatus.Working("PREPARING REVIEW...")
+        viewModelScope.launch(Dispatchers.IO + safe) {
+            // Re-derived here so a stale queue can never delete the last copy of a duplicate.
+            val batch = repo.getStagedBatch().takeIf { it.count > 0 }
+            if (batch == null) {
+                _stagedBatch.value = null
+                _status.value = AutoStatus.Idle
+                return@launch
+            }
+            _stagedBatch.value = batch
+            val sender = try { repo.buildTrashRequest(batch) } catch (e: Exception) { null }
+            if (sender != null) {
+                pendingBatch = batch
+                _status.value = AutoStatus.Working("WAITING FOR CONFIRMATION...")
+                _trashRequests.emit(sender)
+            } else {
+                val ids = repo.deleteDirect(batch)
+                finishRemoval(batch.items.filter { it.id in ids }, permanent = true,
+                    requested = batch.count)
+            }
         }
+    }
+
+    fun onTrashResult(approved: Boolean) {
+        val batch = pendingBatch ?: return
+        pendingBatch = null
+        if (!approved) {
+            _status.value = AutoStatus.Idle   // user declined: nothing happened, queue kept
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO + safe) {
+            finishRemoval(batch.items, permanent = false, requested = batch.count)
+        }
+    }
+
+    private suspend fun finishRemoval(done: List<BiomassFile>, permanent: Boolean, requested: Int) {
+        val (count, bytes) = repo.finalizeRemoved(done)
+        val cycleId = repo.getLatestCycle()?.id ?: 0L
+        if (count > 0) repo.recordLedgerEntry(cycleId, 0L, 0L, bytes, count)
+        _stagedBatch.value = repo.getStagedBatch().takeIf { it.count > 0 }
+        _status.value = when {
+            count == 0 -> AutoStatus.Failure("NOTHING WAS REMOVED")
+            count < requested -> AutoStatus.Done("$count OF $requested ITEMS REMOVED — ${formatBytes(bytes)}")
+            permanent -> AutoStatus.Done("$count ITEMS DELETED — ${formatBytes(bytes)} FREED")
+            else -> AutoStatus.Done("$count ITEMS MOVED TO TRASH — ${formatBytes(bytes)}. Space is freed when Android empties the trash (up to 30 days).")
+        }
+        refreshMetabolicState()
+        _selectedClass.value?.let { openClass(it) }
     }
 
     // ─── PROJECT CLUSTERS ────────────────────────────────────────
     fun dismissCluster(id: Long) {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(Dispatchers.IO + safe) {
             repo.updateClusterAction(id, com.necrosed.autophagic.data.db.entity.ClusterAction.DISMISSED)
         }
     }
 
     fun markClusterInterred(id: Long) {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(Dispatchers.IO + safe) {
             repo.updateClusterAction(id, com.necrosed.autophagic.data.db.entity.ClusterAction.INTERRED)
         }
     }

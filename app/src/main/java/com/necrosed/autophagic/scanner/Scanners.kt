@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import com.necrosed.autophagic.data.db.entity.BiomassItemEntity
 import com.necrosed.autophagic.data.db.entity.MassClassNames
 import com.necrosed.autophagic.data.db.entity.ProjectClusterEntity
@@ -23,16 +24,45 @@ import kotlin.math.PI
 
 object ContentHasher {
 
-    fun hashUri(context: Context, uri: Uri): String? = try {
-        val digest = MessageDigest.getInstance("SHA-256")
-        context.contentResolver.openInputStream(uri)?.use { stream ->
-            val buf = ByteArray(8192)
-            var read: Int
-            while (stream.read(buf).also { read = it } != -1) {
-                digest.update(buf, 0, read)
+    private const val SAMPLE = 64 * 1024
+
+    /**
+     * Cheap pre-filter: SHA-256 over size + first 64 KB + last 64 KB. Two files with different
+     * partial hashes cannot be identical, so multi-GB videos are only fully read when their
+     * head and tail already match.
+     */
+    fun partialHash(context: Context, uri: Uri, size: Long): String? = try {
+        context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+            ParcelFileDescriptor.AutoCloseInputStream(pfd).use { stream ->
+                val ch = stream.channel
+                val digest = MessageDigest.getInstance("SHA-256")
+                digest.update(size.toString().toByteArray())
+                val head = java.nio.ByteBuffer.allocate(minOf(SAMPLE.toLong(), size).toInt())
+                ch.position(0); while (head.hasRemaining() && ch.read(head) > 0) { }
+                digest.update(head.array(), 0, head.position())
+                if (size > SAMPLE) {
+                    val tailLen = minOf(SAMPLE.toLong(), size - SAMPLE).toInt()
+                    val tail = java.nio.ByteBuffer.allocate(tailLen)
+                    ch.position(size - tailLen); while (tail.hasRemaining() && ch.read(tail) > 0) { }
+                    digest.update(tail.array(), 0, tail.position())
+                }
+                digest.digest().joinToString("") { "%02x".format(it) }
             }
         }
-        digest.digest().joinToString("") { "%02x".format(it) }
+    } catch (_: Exception) { null }
+
+    fun hashUri(context: Context, uri: Uri): String? = try {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val ok = context.contentResolver.openInputStream(uri)?.use { stream ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val read = stream.read(buf)
+                if (read == -1) break
+                digest.update(buf, 0, read)
+            }
+            true
+        } ?: false
+        if (ok) digest.digest().joinToString("") { "%02x".format(it) } else null
     } catch (_: Exception) { null }
 }
 
@@ -57,72 +87,67 @@ object ContentHasher {
 
 object PerceptualHasher {
 
-    const val SIMILARITY_THRESHOLD_BITS = 10   // Hamming distance ≤ 10 = similar
+    /**
+     * Hamming distance <= 6 of 64 bits (~90% identical structure).
+     * Was 10, which grouped different screenshots of the same app UI as "duplicates".
+     * Visual groups are always SUGGESTIONS: they must be reviewed, never auto-selected.
+     */
+    const val SIMILARITY_THRESHOLD_BITS = 6
 
-    fun hashUri(context: Context, uri: Uri): Long? = try {
+    private const val N = 32
+    // cos(pi * u * (2x + 1) / (2N)) for u in 0..7, x in 0..N-1 — computed once, not 65 000 times per image
+    private val COS = Array(8) { u -> DoubleArray(N) { x -> cos(PI * u * (2 * x + 1) / (2.0 * N)) } }
+
+    fun hashUri(context: Context, uri: Uri): Long? {
+      return try {
+        // Pass 1: bounds only. A 100-megapixel photo decoded at full size would OOM.
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        val shortSide = minOf(bounds.outWidth, bounds.outHeight)
+        if (shortSide <= 0) return null
+        var sample = 1
+        while (shortSide / (sample * 2) >= 64) sample *= 2
+
         val options = BitmapFactory.Options().apply {
-            inSampleSize   = 4    // Pre-scale for efficiency
+            inSampleSize = sample
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
         context.contentResolver.openInputStream(uri)?.use { stream ->
             val bitmap = BitmapFactory.decodeStream(stream, null, options)
-                ?: return null
-            val hash = computeHash(bitmap)
-            bitmap.recycle()
-            hash
+            if (bitmap == null) null
+            else try { computeHash(bitmap) } finally { if (!bitmap.isRecycled) bitmap.recycle() }
         }
-    } catch (_: Exception) { null }
+      } catch (_: Exception) { null } catch (_: OutOfMemoryError) { null }
+    }
 
     private fun computeHash(bitmap: Bitmap): Long {
-        // Step 1: Resize to 32×32
-        val resized = Bitmap.createScaledBitmap(bitmap, 32, 32, true)
-        val size    = 32
-
-        // Step 2: Convert to grayscale double array
-        val pixels = DoubleArray(size * size)
-        for (y in 0 until size) {
-            for (x in 0 until size) {
-                val px = resized.getPixel(x, y)
-                val r  = (px shr 16) and 0xFF
-                val g  = (px shr 8)  and 0xFF
-                val b  = px          and 0xFF
-                pixels[y * size + x] = 0.299 * r + 0.587 * g + 0.114 * b
-            }
+        val resized = Bitmap.createScaledBitmap(bitmap, N, N, true)
+        val pixels = DoubleArray(N * N)
+        for (y in 0 until N) for (x in 0 until N) {
+            val px = resized.getPixel(x, y)
+            pixels[y * N + x] = 0.299 * ((px shr 16) and 0xFF) + 0.587 * ((px shr 8) and 0xFF) + 0.114 * (px and 0xFF)
         }
-        resized.recycle()
+        if (resized !== bitmap && !resized.isRecycled) resized.recycle()
 
-        // Step 3: 2D DCT — compute for top-left 8×8 block only
         val dct = DoubleArray(64)
-        for (u in 0 until 8) {
-            for (v in 0 until 8) {
-                var sum = 0.0
-                for (y in 0 until size) {
-                    for (x in 0 until size) {
-                        sum += pixels[y * size + x] *
-                            cos(PI * u * (2 * x + 1) / (2.0 * size)) *
-                            cos(PI * v * (2 * y + 1) / (2.0 * size))
-                    }
-                }
-                val cu = if (u == 0) 1.0 / Math.sqrt(2.0) else 1.0
-                val cv = if (v == 0) 1.0 / Math.sqrt(2.0) else 1.0
-                dct[u * 8 + v] = (2.0 / size) * cu * cv * sum
+        for (u in 0 until 8) for (v in 0 until 8) {
+            var sum = 0.0
+            for (y in 0 until N) {
+                val cy = COS[v][y]
+                for (x in 0 until N) sum += pixels[y * N + x] * COS[u][x] * cy
             }
+            val cu = if (u == 0) 1.0 / Math.sqrt(2.0) else 1.0
+            val cv = if (v == 0) 1.0 / Math.sqrt(2.0) else 1.0
+            dct[u * 8 + v] = (2.0 / N) * cu * cv * sum
         }
-
-        // Step 4: Mean (exclude DC component at [0,0])
         val mean = dct.drop(1).average()
-
-        // Step 5: Build 64-bit hash
         var hash = 0L
         dct.forEachIndexed { i, v -> if (v > mean) hash = hash or (1L shl i) }
         return hash
     }
 
-    fun hammingDistance(a: Long, b: Long): Int =
-        java.lang.Long.bitCount(a xor b)
-
-    fun similarity(a: Long, b: Long): Float =
-        1f - hammingDistance(a, b) / 64f
+    fun hammingDistance(a: Long, b: Long): Int = java.lang.Long.bitCount(a xor b)
+    fun similarity(a: Long, b: Long): Float = 1f - hammingDistance(a, b) / 64f
 }
 
 // ═══════════════════════════════════════════════════════════════

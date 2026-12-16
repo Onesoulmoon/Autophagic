@@ -66,8 +66,14 @@ data class DuplicateGroup(
     val totalSizeBytes: Long,
     val sharedHash: String?,
     val members: List<BiomassFile> = emptyList(),
-    // Bytes reclaimable = total - keep one representative
-    val reclaimableBytes: Long = totalSizeBytes - (members.firstOrNull()?.sizeBytes ?: 0L)
+    val title: String = "",
+    // Bytes reclaimable = total minus the one copy we keep. With members loaded the
+    // representative (listed first) is exact; without them assume equal-sized copies.
+    // (The old default reported the whole group as reclaimable when members were not loaded.)
+    val reclaimableBytes: Long =
+        if (members.isNotEmpty()) totalSizeBytes - members.first().sizeBytes
+        else if (memberCount > 0) totalSizeBytes - totalSizeBytes / memberCount
+        else 0L
 )
 
 // ─── METABOLIC CYCLE ────────────────────────────────────────────

@@ -19,23 +19,8 @@ import com.necrosed.autophagic.R
 // organism name. The living thing deserves one serif moment.
 // ═══════════════════════════════════════════════════════════════
 
-private val GFontProvider = GoogleFont.Provider(
-    providerAuthority = "com.google.android.gms.fonts",
-    providerPackage   = "com.google.android.gms",
-    certificates      = R.array.com_google_android_gms_fonts_certs
-)
-
-val PlexMono = FontFamily(
-    Font(GoogleFont("IBM Plex Mono"), GFontProvider, FontWeight.Normal),
-    Font(GoogleFont("IBM Plex Mono"), GFontProvider, FontWeight.Medium),
-    Font(GoogleFont("IBM Plex Mono"), GFontProvider, FontWeight.SemiBold),
-)
-
-val Spectral = FontFamily(
-    Font(GoogleFont("Spectral"), GFontProvider, FontWeight.Normal),
-    Font(GoogleFont("Spectral"), GFontProvider, FontWeight.Medium),
-    Font(GoogleFont("Spectral"), GFontProvider, FontWeight.Normal, FontStyle.Italic),
-)
+val PlexMono = FontFamily.Monospace
+val Spectral = FontFamily.Serif
 
 // ─── SCALE ──────────────────────────────────────────────────────
 
@@ -53,18 +38,18 @@ val AutoWordmark = TextStyle(
 val AutoMassHead = TextStyle(
     fontFamily    = PlexMono,
     fontWeight    = FontWeight.SemiBold,
-    fontSize      = 10.sp,
+    fontSize      = 12.sp,
     lineHeight    = 14.sp,
-    letterSpacing = 3.sp
+    letterSpacing = 2.sp
 )
 
 // Section labels
 val AutoLabel = TextStyle(
     fontFamily    = PlexMono,
     fontWeight    = FontWeight.Normal,
-    fontSize      = 9.sp,
+    fontSize      = 12.sp,
     lineHeight    = 12.sp,
-    letterSpacing = 2.sp,
+    letterSpacing = 1.2.sp,
     color         = AutoGrayDim
 )
 
@@ -72,7 +57,7 @@ val AutoLabel = TextStyle(
 val AutoData = TextStyle(
     fontFamily    = PlexMono,
     fontWeight    = FontWeight.Normal,
-    fontSize      = 13.sp,
+    fontSize      = 15.sp,
     lineHeight    = 18.sp,
     letterSpacing = 0.3.sp,
     color         = AutoPaper
@@ -92,7 +77,7 @@ val AutoMetric = TextStyle(
 val AutoFileName = TextStyle(
     fontFamily    = PlexMono,
     fontWeight    = FontWeight.Normal,
-    fontSize      = 11.sp,
+    fontSize      = 15.sp,
     lineHeight    = 16.sp,
     letterSpacing = 0.2.sp,
     color         = AutoPaper
@@ -102,16 +87,16 @@ val AutoFileName = TextStyle(
 val AutoBadge = TextStyle(
     fontFamily    = PlexMono,
     fontWeight    = FontWeight.SemiBold,
-    fontSize      = 8.sp,
+    fontSize      = 10.sp,
     lineHeight    = 11.sp,
-    letterSpacing = 2.sp
+    letterSpacing = 1.2.sp
 )
 
 // Micro — hashes, timestamps, footnotes
 val AutoMicro = TextStyle(
     fontFamily    = PlexMono,
     fontWeight    = FontWeight.Normal,
-    fontSize      = 9.sp,
+    fontSize      = 12.sp,
     lineHeight    = 13.sp,
     letterSpacing = 0.3.sp,
     color         = AutoGrayDim
@@ -121,7 +106,7 @@ val AutoMicro = TextStyle(
 val AutoNav = TextStyle(
     fontFamily    = PlexMono,
     fontWeight    = FontWeight.Medium,
-    fontSize      = 8.sp,
+    fontSize      = 10.sp,
     lineHeight    = 11.sp,
-    letterSpacing = 2.sp
+    letterSpacing = 1.2.sp
 )

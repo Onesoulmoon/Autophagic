@@ -1,6 +1,9 @@
 <resources>
     <style name="Theme.Autophagic" parent="Theme.Material3.DayNight.NoActionBar">
+        <!-- Avoids a white flash before Compose draws -->
+        <item name="android:windowBackground">@color/autophagic_void</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
     </style>
+    <color name="autophagic_void">#FF08070B</color>
 </resources>

@@ -1,224 +1,337 @@
 package com.necrosed.autophagic.data.repository
 
 import android.content.Context
+import android.content.IntentSender
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
-import com.necrosed.autophagic.data.db.dao.BiomassDao
+import androidx.room.withTransaction
+import com.necrosed.autophagic.data.db.AutophagicDatabase
+import com.necrosed.autophagic.data.db.dao.ClassStat
 import com.necrosed.autophagic.data.db.entity.*
-import com.necrosed.autophagic.data.db.entity.MassClassNames
 import com.necrosed.autophagic.data.model.*
 import com.necrosed.autophagic.scanner.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.*
 
+// ═══════════════════════════════════════════════════════════════
+// BIOMASS REPOSITORY — duplicate / age analysis over MediaStore
+//
+// Fixes vs. the previous version:
+//  • Scans are incremental: ids, hashes and the review queue survive
+//    a rescan (old code ran DELETE FROM biomass_items every time).
+//  • One scan at a time (worker and UI could run two concurrently).
+//  • Deduplication covers EVERY candidate (old code looked at only
+//    the first 500 unhashed files and 100 images, then stopped).
+//  • Hashing is staged: group by size → head/tail hash → full hash.
+//  • Visual grouping no longer overwrites perceptual hashes / exact
+//    groups (it re-inserted stale row copies).
+//  • Aggregates come from SQL GROUP BY, not from loading every row.
+//  • Recycling goes through MediaStore's user-confirmed trash request;
+//    the old code never launched the request, so nothing was trashed
+//    while the UI reported success.
+//  • A duplicate group can never lose all of its copies.
+// ═══════════════════════════════════════════════════════════════
+
 class BiomassRepository(
-    private val dao: BiomassDao,
+    private val db: AutophagicDatabase,
     private val context: Context
 ) {
-    private val mediaScanner   = MediaScanner(context)
+    private val dao = db.biomassDao()
+    private val mediaScanner = MediaScanner(context)
+
+    companion object {
+        private val scanLock = Mutex()
+        private const val DAY_MS = 86_400_000L
+        private const val PHASH_FAILED = Long.MIN_VALUE
+        val EMPTY = DigitalBiomass(0L, 0L, 0, 0L, 0, 0L, 0, 0L, 0, 0L, 0)
+    }
 
     // ─── OBSERVE ────────────────────────────────────────────────
 
     fun observeBiomass(): Flow<DigitalBiomass?> =
-        dao.observeAll().map { items ->
-            if (items.isEmpty()) null
-            else buildBiomass(items)
-        }
+        dao.observeClassStats().map { stats -> toBiomass(stats) }.flowOn(Dispatchers.IO)
 
     fun observeByClass(massClass: String): Flow<List<BiomassFile>> =
-        dao.observeByClass(massClass).map { list -> list.map { it.toDomain() } }
+        dao.observeByClass(massClass).map { list -> list.map { it.toDomain() } }.flowOn(Dispatchers.IO)
 
     fun observeDuplicateGroups(): Flow<List<DuplicateGroup>> =
-        dao.observeGroups().map { groups -> groups.map { it.toDomain() } }
+        dao.observeGroups().map { groups ->
+            val names = dao.representativeNames().associate { it.groupId to it.fileName }
+            groups.map { it.toDomain().copy(title = names[it.id] ?: "") }
+        }.flowOn(Dispatchers.IO)
 
     fun observePendingClusters(): Flow<List<ProjectCluster>> =
-        dao.observePendingClusters().map { list -> list.map { it.toDomain() } }
+        dao.observePendingClusters().map { list -> list.map { it.toDomain() } }.flowOn(Dispatchers.IO)
 
-    // ─── FULL METABOLIC SCAN ─────────────────────────────────────
+    // ─── FULL SCAN ──────────────────────────────────────────────
 
+    /** Returns the stored biomass unchanged if another scan is already running. */
     suspend fun runFullScan(
         cycleId: Long,
         onProgress: suspend (ScanProgress) -> Unit = {}
     ): DigitalBiomass = withContext(Dispatchers.IO) {
-        // Phase 1: Ingest from MediaStore
-        onProgress(ScanProgress(ScanPhase.INGESTING, 0, 0, "INGESTING BIOMASS..."))
-        val ingest = mediaScanner.ingestAll { count ->
-            onProgress(ScanProgress(ScanPhase.INGESTING, count, count, "INGESTING — $count FILES"))
+        if (!scanLock.tryLock()) return@withContext getCurrentBiomass() ?: EMPTY
+        try {
+            val seenAt = System.currentTimeMillis()
+
+            // Phase 1 — incremental ingest
+            onProgress(ScanProgress(ScanPhase.INGESTING, 0, 0, "INGESTING..."))
+            var total = 0
+            val batch = ArrayList<BiomassItemEntity>(200)
+            suspend fun flushBatch() {
+                if (batch.isEmpty()) return
+                db.withTransaction {
+                    for (it in batch) {
+                        val updated = dao.touch(
+                            it.contentUri, it.fileName, it.mimeType, it.sizeBytes,
+                            it.dateAdded, it.dateModified, it.relativePath, seenAt
+                        )
+                        if (updated == 0) dao.insertIgnore(it)
+                    }
+                }
+                batch.clear()
+            }
+            mediaScanner.scanAsFlow(seenAt).collect { item ->
+                batch += item
+                total++
+                if (batch.size >= 200) {
+                    flushBatch()
+                    onProgress(ScanProgress(ScanPhase.INGESTING, total, total, "INGESTING — $total FILES"))
+                }
+            }
+            flushBatch()
+
+            // No rows at all usually means the media permission was revoked, not that the phone
+            // is empty. Do not wipe the previous results in that case.
+            if (total > 0) dao.deleteUnseen(seenAt)
+
+            // Phase 2 — classification (single SQL pass)
+            onProgress(ScanProgress(ScanPhase.CLASSIFYING, 0, total, "CLASSIFYING MASS..."))
+            val now = System.currentTimeMillis()
+            dao.classifyByAge(now - 7 * DAY_MS, now - 90 * DAY_MS)
+            dao.markWaste()
+
+            // Phase 3 — duplicates
+            dao.clearGroups()
+            dao.resetGrouping()
+            onProgress(ScanProgress(ScanPhase.HASHING, 0, total, "COMPARING FILES..."))
+            runExactDeduplication(onProgress)
+            onProgress(ScanProgress(ScanPhase.DEDUPLICATING, 0, 0, "VISUAL COMPARISON..."))
+            runVisualDeduplication(onProgress)
+            dao.remarkRedundant()
+            dao.unstageRepresentatives()
+
+            // Phase 4 — project clusters (no pile-up of stale PENDING rows)
+            dao.clearPendingClusters()
+            ProjectDetector.detectClusters(dao.getByClass(MassClassNames.DORMANT))
+                .forEach { dao.insertCluster(it) }
+
+            onProgress(ScanProgress(ScanPhase.COMPLETE, total, total, "CYCLE COMPLETE"))
+            getCurrentBiomass() ?: EMPTY
+        } finally {
+            scanLock.unlock()
         }
-
-        // Insert all items (replace existing)
-        dao.clearAll()
-        dao.clearGroups()
-        dao.insertItems(ingest.items)
-
-        // Phase 2: Classify by age
-        onProgress(ScanProgress(ScanPhase.CLASSIFYING, 0, ingest.items.size, "CLASSIFYING MASS..."))
-        val classifications = MassClassifier.classifyBatch(ingest.items)
-        classifications.forEach { (id, cls) -> dao.updateMassClass(id, cls) }
-
-        // Phase 3: Exact hash deduplication
-        onProgress(ScanProgress(ScanPhase.HASHING, 0, ingest.items.size, "COMPUTING HASHES..."))
-        runExactDeduplication(onProgress)
-
-        // Phase 4: Perceptual hash (images only)
-        onProgress(ScanProgress(ScanPhase.DEDUPLICATING, 0, 0, "VISUAL DEDUPLICATION..."))
-        runVisualDeduplication(onProgress)
-
-        // Phase 5: Project cluster detection
-        val allItems = dao.observeAll().let {
-            dao.getByClass(MassClassNames.DORMANT)
-        }
-        val clusters = ProjectDetector.detectClusters(allItems)
-        clusters.forEach { dao.insertCluster(it) }
-
-        onProgress(ScanProgress(ScanPhase.COMPLETE, ingest.items.size, ingest.items.size, "METABOLIC CYCLE COMPLETE"))
-
-        // Build and return final biomass snapshot
-        val finalItems = buildBiomassFromDb()
-        finalItems ?: DigitalBiomass(0L, 0L, 0, 0L, 0, 0L, 0, 0L, 0, 0L, 0)
     }
 
-    // ─── EXACT DEDUPLICATION ────────────────────────────────────
+    // ─── EXACT DEDUPLICATION (size → head/tail → full SHA-256) ───
 
     private suspend fun runExactDeduplication(onProgress: suspend (ScanProgress) -> Unit) {
-        val hashGroups = mutableMapOf<String, MutableList<BiomassItemEntity>>()
-        val unhashed   = dao.getUnhashed(500)
-
-        unhashed.forEachIndexed { i, item ->
-            val uri  = Uri.parse(item.contentUri)
-            val hash = ContentHasher.hashUri(context, uri) ?: return@forEachIndexed
-            dao.updateExactHash(item.id, hash)
-            dao.updateMassClass(item.id, item.massClass)
-            hashGroups.getOrPut(hash) { mutableListOf() }.add(item)
-            if (i % 20 == 0) onProgress(ScanProgress(ScanPhase.HASHING, i, unhashed.size, "HASHING $i/${unhashed.size}"))
-        }
-
-        // Create duplicate groups for hashes with multiple files
-        hashGroups.filter { it.value.size > 1 }.forEach { (hash, members) ->
-            val rep     = members.maxByOrNull { it.dateAdded } ?: members.first()
-            val groupId = dao.insertGroup(
-                DuplicateGroupEntity(
-                    groupType          = DuplicateType.EXACT,
-                    representativeUri  = rep.contentUri,
-                    memberCount        = members.size,
-                    totalSizeBytes     = members.sumOf { it.sizeBytes },
-                    sharedHash         = hash
-                )
+        val sizes = dao.duplicateCandidateSizes()
+        sizes.forEachIndexed { i, size ->
+            currentCoroutineContext().ensureActive()
+            if (i % 5 == 0) onProgress(
+                ScanProgress(ScanPhase.HASHING, i, sizes.size, "COMPARING $i/${sizes.size}")
             )
-            members.forEach { member ->
-                dao.assignToGroup(member.id, groupId, member.id == rep.id)
-                dao.updateMassClass(member.id, MassClassNames.REDUNDANT)
+
+            val items = dao.itemsBySize(size)
+            val known = items.filter { it.exactHash != null }
+            val fresh = items.filter { it.exactHash == null }
+
+            // Fresh files only need a full read if they could match something.
+            val needFull = ArrayList<BiomassItemEntity>()
+            if (known.isEmpty()) {
+                val buckets = HashMap<String, MutableList<BiomassItemEntity>>()
+                for (f in fresh) {
+                    val ph = ContentHasher.partialHash(context, Uri.parse(f.contentUri), f.sizeBytes) ?: continue
+                    buckets.getOrPut(ph) { mutableListOf() }.add(f)
+                }
+                buckets.values.filter { it.size > 1 }.forEach { needFull += it }
+            } else {
+                needFull += fresh   // must be compared against already-hashed copies
             }
+
+            for (f in needFull) {
+                currentCoroutineContext().ensureActive()
+                ContentHasher.hashUri(context, Uri.parse(f.contentUri))?.let {
+                    dao.updateExactHash(f.id, it)
+                }
+            }
+
+            val hashed = dao.itemsBySize(size).filter { it.exactHash != null }
+            hashed.groupBy { it.exactHash!! }
+                .filter { it.value.size > 1 }
+                .forEach { (hash, members) ->
+                    val rep = members.maxByOrNull { it.dateAdded } ?: members.first()
+                    val gid = dao.insertGroup(
+                        DuplicateGroupEntity(
+                            groupType = DuplicateType.EXACT,
+                            representativeUri = rep.contentUri,
+                            memberCount = members.size,
+                            totalSizeBytes = members.sumOf { it.sizeBytes },
+                            sharedHash = hash
+                        )
+                    )
+                    members.forEach { dao.assignToGroup(it.id, gid, it.id == rep.id) }
+                }
         }
     }
 
-    // ─── VISUAL DEDUPLICATION ───────────────────────────────────
+    // ─── VISUAL DEDUPLICATION (suggestions only) ────────────────
 
     private suspend fun runVisualDeduplication(onProgress: suspend (ScanProgress) -> Unit) {
-        val images = dao.getUnpHashed(100)
-        val hashed = mutableListOf<Pair<BiomassItemEntity, Long>>()
-
-        images.forEachIndexed { i, item ->
-            val uri   = Uri.parse(item.contentUri)
-            val pHash = PerceptualHasher.hashUri(context, uri) ?: return@forEachIndexed
-            dao.updatePerceptualHash(item.id, pHash)
-            hashed.add(item to pHash)
-            if (i % 10 == 0) onProgress(ScanProgress(ScanPhase.DEDUPLICATING, i, images.size, "VISUAL HASH $i/${images.size}"))
+        var done = 0
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val batch = dao.getUnpHashed(100)
+            if (batch.isEmpty()) break
+            for (item in batch) {
+                val h = PerceptualHasher.hashUri(context, Uri.parse(item.contentUri))
+                dao.updatePerceptualHash(item.id, h ?: PHASH_FAILED)   // always progresses
+                done++
+            }
+            onProgress(ScanProgress(ScanPhase.DEDUPLICATING, done, 0, "VISUAL HASH $done"))
         }
 
-        // Find visual duplicates using Hamming distance
-        val grouped = mutableSetOf<Long>()
-        for (i in hashed.indices) {
-            if (hashed[i].first.id in grouped) continue
-            val (baseItem, baseHash) = hashed[i]
-            val similar = mutableListOf(baseItem)
-
-            for (j in (i + 1) until hashed.size) {
-                val (compItem, compHash) = hashed[j]
-                if (compItem.id in grouped) continue
-                val dist = PerceptualHasher.hammingDistance(baseHash, compHash)
-                if (dist <= PerceptualHasher.SIMILARITY_THRESHOLD_BITS) {
-                    similar.add(compItem)
+        val images = dao.hashedUngroupedImages()
+        val used = BooleanArray(images.size)
+        for (i in images.indices) {
+            if (used[i]) continue
+            val seed = images[i]
+            val cluster = mutableListOf(seed)
+            for (j in i + 1 until images.size) {
+                if (used[j]) continue
+                if (PerceptualHasher.hammingDistance(seed.perceptualHash, images[j].perceptualHash)
+                    <= PerceptualHasher.SIMILARITY_THRESHOLD_BITS) {
+                    cluster += images[j]; used[j] = true
                 }
             }
+            if (cluster.size < 2) continue
+            used[i] = true
 
-            if (similar.size > 1) {
-                val rep     = similar.maxByOrNull { it.dateAdded } ?: similar.first()
-                val groupId = dao.insertGroup(
-                    DuplicateGroupEntity(
-                        groupType         = DuplicateType.VISUAL,
-                        representativeUri = rep.contentUri,
-                        memberCount       = similar.size,
-                        totalSizeBytes    = similar.sumOf { it.sizeBytes }
-                    )
+            val rep = cluster.maxByOrNull { it.dateAdded } ?: seed
+            val gid = dao.insertGroup(
+                DuplicateGroupEntity(
+                    groupType = DuplicateType.VISUAL,
+                    representativeUri = rep.contentUri,
+                    memberCount = cluster.size,
+                    totalSizeBytes = cluster.sumOf { it.sizeBytes }
                 )
-                similar.forEach { member ->
-                    val sim = PerceptualHasher.similarity(baseHash,
-                        hashed.find { it.first.id == member.id }?.second ?: baseHash)
-                    dao.insertItem(member.copy(
-                        duplicateGroupId      = groupId,
-                        visualSimilarity      = sim,
-                        isGroupRepresentative = member.id == rep.id,
-                        massClass             = if (member.id != rep.id) MassClassNames.REDUNDANT else member.massClass
-                    ))
-                    grouped.add(member.id)
-                }
+            )
+            cluster.forEach { m ->
+                dao.assignToGroup(m.id, gid, m.id == rep.id)
+                dao.updateSimilarity(m.id, PerceptualHasher.similarity(seed.perceptualHash, m.perceptualHash))
             }
         }
     }
 
-    // ─── RECYCLE ────────────────────────────────────────────────
+    // ─── REVIEW QUEUE ───────────────────────────────────────────
 
     suspend fun stageForRecycle(id: Long) = dao.setStagedForRecycle(id, true)
     suspend fun unstageForRecycle(id: Long) = dao.setStagedForRecycle(id, false)
     suspend fun stageGroupForRecycle(groupId: Long) = dao.stageGroupForRecycle(groupId)
     suspend fun clearGroupStaging(groupId: Long) = dao.clearGroupStaging(groupId)
 
+    /**
+     * The batch the user will confirm. Guarantees that no duplicate group loses every copy:
+     * if all members of a group are staged, one (the representative) is un-staged.
+     */
     suspend fun getStagedBatch(): RecycleBatch {
-        val staged = dao.getStaged().map { it.toDomain() }
-        return RecycleBatch(staged)
+        val staged = dao.getStaged()
+        val protectedIds = HashSet<Long>()
+        staged.filter { it.duplicateGroupId != null }
+            .groupBy { it.duplicateGroupId!! }
+            .forEach { (gid, members) ->
+                if (members.size >= dao.groupSize(gid)) {
+                    val keep = members.firstOrNull { it.isGroupRepresentative }
+                        ?: members.maxByOrNull { it.dateAdded }!!
+                    protectedIds += keep.id
+                    dao.setStagedForRecycle(keep.id, false)
+                }
+            }
+        return RecycleBatch(staged.filter { it.id !in protectedIds }.map { it.toDomain() })
     }
 
-    // Execute recycle: send to system trash where supported, delete otherwise
-    suspend fun executeRecycle(batch: RecycleBatch): Int = withContext(Dispatchers.IO) {
-        var recycled = 0
-        batch.items.forEach { file ->
-            val uri = Uri.parse(file.contentUri)
-            val success = try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    MediaStore.createTrashRequest(context.contentResolver, listOf(uri), true)
-                    true
+    /**
+     * Android 11+: returns the system confirmation (trash) for the whole batch.
+     * It must be launched from an Activity; nothing is trashed until the user approves it.
+     */
+    fun buildTrashRequest(batch: RecycleBatch): IntentSender? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || batch.items.isEmpty()) return null
+        val uris = batch.items.map { Uri.parse(it.contentUri) }
+        return MediaStore.createTrashRequest(context.contentResolver, uris, true).intentSender
+    }
+
+    /** Android 10 and below: direct delete. Returns the ids that were actually removed. */
+    suspend fun deleteDirect(batch: RecycleBatch): List<Long> = withContext(Dispatchers.IO) {
+        batch.items.filter { f ->
+            try { context.contentResolver.delete(Uri.parse(f.contentUri), null, null) > 0 }
+            catch (_: Exception) { false }
+        }.map { it.id }
+    }
+
+    /** Drops rows for files that are gone, repairs the duplicate groups they belonged to. */
+    suspend fun finalizeRemoved(items: List<BiomassFile>): Pair<Int, Long> = withContext(Dispatchers.IO) {
+        if (items.isEmpty()) return@withContext 0 to 0L
+        val groupIds = items.mapNotNull { it.duplicateGroupId }.toSet()
+        db.withTransaction {
+            items.map { it.id }.chunked(500).forEach { dao.deleteByIds(it) }
+            for (gid in groupIds) {
+                val remaining = dao.groupSize(gid)
+                if (remaining < 2) {
+                    dao.clearGroupAssignments(gid)
+                    dao.deleteGroup(gid)
                 } else {
-                    context.contentResolver.delete(uri, null, null) > 0
+                    val members = dao.getGroupMembers(gid)
+                    if (members.none { it.isGroupRepresentative }) {
+                        val rep = members.maxByOrNull { it.dateAdded } ?: members.first()
+                        dao.assignToGroup(rep.id, gid, true)
+                        dao.updateGroupRep(gid, rep.contentUri)
+                    }
+                    dao.updateGroupTotals(gid, remaining, dao.groupBytes(gid))
                 }
-            } catch (_: Exception) { false }
-            if (success) recycled++
+            }
+            val now = System.currentTimeMillis()
+            dao.classifyByAge(now - 7 * DAY_MS, now - 90 * DAY_MS)
+            dao.markWaste()
+            dao.remarkRedundant()
         }
-        recycled
+        items.size to items.sumOf { it.sizeBytes }
     }
 
     // ─── BIOMASS READS ──────────────────────────────────────────
 
-    suspend fun getCurrentBiomass(): DigitalBiomass? = buildBiomassFromDb()
+    suspend fun getCurrentBiomass(): DigitalBiomass? = toBiomass(dao.classStats())
 
     suspend fun getDuplicateGroupWithMembers(groupId: Long): DuplicateGroup? {
-        val group   = dao.getGroup(groupId) ?: return null
-        val members = dao.getGroupMembers(groupId).map { it.toDomain() }
-        return group.toDomain(members)
+        val group = dao.getGroup(groupId) ?: return null
+        return group.toDomain(dao.getGroupMembers(groupId).map { it.toDomain() })
     }
 
     suspend fun getFilesForClass(massClass: String): List<BiomassFile> =
         dao.getByClass(massClass).map { it.toDomain() }
 
-    suspend fun updateClusterAction(id: Long, action: String) =
-        dao.updateClusterAction(id, action)
-
+    suspend fun updateClusterAction(id: Long, action: String) = dao.updateClusterAction(id, action)
     suspend fun getTotalReclaimed() = dao.totalReclaimed()
+    suspend fun totalSizeNow() = dao.totalSizeNow()
 
     // ─── LEDGER ─────────────────────────────────────────────────
 
@@ -226,16 +339,12 @@ class BiomassRepository(
         cycleId: Long, accumulatedBytes: Long,
         redundantBytes: Long, reclaimedBytes: Long, itemsReclaimed: Int
     ) {
-        val dateStr = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
-            .format(Date())
+        val dateStr = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date())
         dao.insertLedgerEntry(
             LedgerEntryEntity(
-                cycleDate       = dateStr,
-                cycleId         = cycleId,
-                accumulatedBytes = accumulatedBytes,
-                redundantBytes  = redundantBytes,
-                reclaimedBytes  = reclaimedBytes,
-                itemsReclaimed  = itemsReclaimed
+                cycleDate = dateStr, cycleId = cycleId,
+                accumulatedBytes = accumulatedBytes, redundantBytes = redundantBytes,
+                reclaimedBytes = reclaimedBytes, itemsReclaimed = itemsReclaimed
             )
         )
     }
@@ -245,64 +354,54 @@ class BiomassRepository(
 
     // ─── CYCLE ──────────────────────────────────────────────────
 
-    suspend fun startCycle(): Long =
-        dao.insertCycle(MetabolicCycleEntity(startedAt = System.currentTimeMillis()))
+    /** A cycle left RUNNING by a crash used to block every future scan forever. */
+    suspend fun abortStaleCycles() =
+        dao.abortStaleCycles(System.currentTimeMillis() - 6 * 3_600_000L, System.currentTimeMillis())
+
+    suspend fun startCycle(): Long {
+        abortStaleCycles()
+        return dao.insertCycle(MetabolicCycleEntity(startedAt = System.currentTimeMillis()))
+    }
+
+    suspend fun abortCycle(id: Long) = dao.abortCycle(id, System.currentTimeMillis())
+    suspend fun hasRunningCycle(): Boolean = dao.getRunningCycle() != null
 
     suspend fun completeCycle(id: Long, biomass: DigitalBiomass) {
-        val existing = dao.getLatestCycle() ?: return
+        val existing = dao.getCycle(id) ?: return
         dao.updateCycle(existing.copy(
-            completedAt    = System.currentTimeMillis(),
-            status         = CycleStatus.COMPLETE,
-            totalExamined  = biomass.totalCount,
+            completedAt = System.currentTimeMillis(),
+            status = CycleStatus.COMPLETE,
+            totalExamined = biomass.totalCount,
             totalSizeBytes = biomass.totalBytes,
-            activeCount    = biomass.activeCount,   activeSize = biomass.activeBytes,
-            stableCount    = biomass.stableCount,   stableSize = biomass.stableBytes,
-            dormantCount   = biomass.dormantCount,  dormantSize = biomass.dormantBytes,
+            activeCount = biomass.activeCount, activeSize = biomass.activeBytes,
+            stableCount = biomass.stableCount, stableSize = biomass.stableBytes,
+            dormantCount = biomass.dormantCount, dormantSize = biomass.dormantBytes,
             redundantCount = biomass.redundantCount, redundantSize = biomass.redundantBytes,
-            wasteCount     = biomass.wasteCount,    wasteSize = biomass.wasteBytes
+            wasteCount = biomass.wasteCount, wasteSize = biomass.wasteBytes
         ))
     }
 
     suspend fun getLatestCycle(): MetabolicCycle? {
-        val entity  = dao.getLatestCycle() ?: return null
+        val entity = dao.getLatestCycle() ?: return null
         val biomass = getCurrentBiomass() ?: return null
         return entity.toDomain(biomass)
     }
 
-    // ─── PRIVATE HELPERS ────────────────────────────────────────
+    // ─── HELPERS ────────────────────────────────────────────────
 
-    private suspend fun buildBiomassFromDb(): DigitalBiomass? {
-        val total = dao.totalCount()
-        if (total == 0) return null
+    private fun toBiomass(stats: List<ClassStat>): DigitalBiomass? {
+        if (stats.isEmpty()) return null
+        fun c(cls: String) = stats.firstOrNull { it.massClass == cls }?.cnt?.toInt() ?: 0
+        fun b(cls: String) = stats.firstOrNull { it.massClass == cls }?.bytes ?: 0L
         return DigitalBiomass(
-            totalBytes     = dao.totalSize(),
-            activeBytes    = dao.sizeByClass(MassClassNames.ACTIVE),
-            activeCount    = dao.countByClass(MassClassNames.ACTIVE),
-            stableBytes    = dao.sizeByClass(MassClassNames.STABLE),
-            stableCount    = dao.countByClass(MassClassNames.STABLE),
-            dormantBytes   = dao.sizeByClass(MassClassNames.DORMANT),
-            dormantCount   = dao.countByClass(MassClassNames.DORMANT),
-            redundantBytes = dao.sizeByClass(MassClassNames.REDUNDANT),
-            redundantCount = dao.countByClass(MassClassNames.REDUNDANT),
-            wasteBytes     = dao.sizeByClass(MassClassNames.WASTE),
-            wasteCount     = dao.countByClass(MassClassNames.WASTE)
+            totalBytes = stats.sumOf { it.bytes },
+            activeBytes = b(MassClassNames.ACTIVE), activeCount = c(MassClassNames.ACTIVE),
+            stableBytes = b(MassClassNames.STABLE), stableCount = c(MassClassNames.STABLE),
+            dormantBytes = b(MassClassNames.DORMANT), dormantCount = c(MassClassNames.DORMANT),
+            redundantBytes = b(MassClassNames.REDUNDANT), redundantCount = c(MassClassNames.REDUNDANT),
+            wasteBytes = b(MassClassNames.WASTE), wasteCount = c(MassClassNames.WASTE)
         )
     }
-
-    private fun buildBiomass(items: List<BiomassItemEntity>): DigitalBiomass {
-        fun count(cls: String) = items.count { it.massClass == cls }
-        fun size(cls: String)  = items.filter { it.massClass == cls }.sumOf { it.sizeBytes }
-        return DigitalBiomass(
-            totalBytes     = items.sumOf { it.sizeBytes },
-            activeBytes    = size(MassClassNames.ACTIVE),    activeCount = count(MassClassNames.ACTIVE),
-            stableBytes    = size(MassClassNames.STABLE),    stableCount = count(MassClassNames.STABLE),
-            dormantBytes   = size(MassClassNames.DORMANT),   dormantCount = count(MassClassNames.DORMANT),
-            redundantBytes = size(MassClassNames.REDUNDANT), redundantCount = count(MassClassNames.REDUNDANT),
-            wasteBytes     = size(MassClassNames.WASTE),     wasteCount = count(MassClassNames.WASTE)
-        )
-    }
-
-    // ─── ENTITY → DOMAIN ────────────────────────────────────────
 
     private fun BiomassItemEntity.toDomain() = BiomassFile(
         id = id, contentUri = contentUri, fileName = fileName, mimeType = mimeType,

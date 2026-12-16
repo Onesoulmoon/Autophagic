@@ -20,7 +20,9 @@ import androidx.room.*
         Index(value = ["content_uri"], unique = true),
         Index(value = ["mass_class"]),
         Index(value = ["duplicate_group_id"]),
-        Index(value = ["scanned_at"])
+        Index(value = ["scanned_at"]),
+        Index(value = ["mime_type"]),
+        Index(value = ["size_bytes"])
     ]
 )
 data class BiomassItemEntity(
