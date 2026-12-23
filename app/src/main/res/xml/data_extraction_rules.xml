@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The encrypted database and its Keystore-wrapped key cannot be restored on another
+     device or after reinstall (the key does not travel). Backing up either produced a
+     database that could never be opened again. Local-first: nothing leaves the device. -->
+<data-extraction-rules>
+    <cloud-backup><exclude domain="root" /></cloud-backup>
+    <device-transfer><exclude domain="root" /></device-transfer>
+</data-extraction-rules>
